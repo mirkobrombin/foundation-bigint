@@ -1,0 +1,115 @@
+package bigint
+
+import octets
+import vec
+
+// Returns how many digits of a base fit in 32 bits, and what they reach.
+struct chunk {
+    size usize
+    value u64
+}
+
+fn chunkOf(base u64) chunk {
+    var out = chunk { size = 0 value = 1 }
+    while out.value * base <= 0xFFFFFFFF {
+        out.value = out.value * base
+        out.size += 1
+    }
+    out
+}
+
+fn letterOf(digit u64) u64 {
+    if digit < 10 return digit + 48
+    digit + 87
+}
+
+fn digitOf(letter u64) u64 {
+    if letter >= 48 && letter <= 57 return letter - 48
+    if letter >= 97 && letter <= 122 return letter - 87
+    if letter >= 65 && letter <= 90 return letter - 55
+    99
+}
+
+fn checkBase(base u64) void {
+    if base < 2 || base > 36 {
+        panic("base is not from 2 to 36")
+    }
+}
+
+methods Int {
+    // Writes the number in decimal digits.
+    fn Text(self) String {
+        self.TextIn(10)
+    }
+
+    // Writes the number in a base from 2 to 36, with small letters for the
+    // digits after 9.
+    fn TextIn(self, base u64) String {
+        checkBase(base)
+        if self.IsZero() return "0"
+        const chunk = chunkOf(base)
+        var letters = octets.New()
+        var rest = self.digits.Copy()
+        while !rest.IsEmpty() {
+            var piece = shrinkBy(&rest, chunk.value)
+            var left = chunk.size
+            while left > 0 && (piece > 0 || !rest.IsEmpty()) {
+                letters.Push(letterOf(piece % base))
+                piece = piece / base
+                left -= 1
+            }
+        }
+        var out = octets.New()
+        if self.negative {
+            out.Push(45)
+        }
+        var at = letters.Len()
+        while at > 0 {
+            at -= 1
+            out.Push(letters.At(at))
+        }
+        const text = out.Text() else {
+            return ""
+        }
+        text
+    }
+}
+
+// Reads a number in decimal digits, with a sign before it or without.
+fn Parse(value String) Option<Int> {
+    ParseIn(value, 10)
+}
+
+// Reads a number in a base from 2 to 36. Large and small letters are the same.
+fn ParseIn(value String, base u64) Option<Int> {
+    checkBase(base)
+    const letters = octets.FromText(value)
+    var at usize = 0
+    var negative = false
+    if letters.Len() > 1 {
+        const sign = letters.At(0)
+        negative = sign == 45
+        if sign == 45 || sign == 43 {
+            at = 1
+        }
+    }
+    if at == letters.Len() return .None
+    const chunk = chunkOf(base)
+    var digits = vec.NewWords()
+    var piece u64 = 0
+    var scale u64 = 1
+    while at < letters.Len() {
+        const digit = digitOf(letters.At(at))
+        if digit >= base return .None
+        piece = piece * base + digit
+        scale = scale * base
+        at += 1
+        if scale == chunk.value || at == letters.Len() {
+            growBy(&digits, scale, piece)
+            piece = 0
+            scale = 1
+        }
+    }
+    trim(&digits)
+    .Some(signed(negative, $digits))
+}

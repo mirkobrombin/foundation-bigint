@@ -1,0 +1,334 @@
+package bigint
+
+import octets
+import std.concurrent
+import vec
+
+// A whole number of any size. Every method returns a new number and leaves its
+// own as it is.
+@concurrent.Transferable()
+struct Int {
+    negative bool
+    digits vec.Words
+
+    // Tells whether the number is zero.
+    fn IsZero(self) bool {
+        self.digits.IsEmpty()
+    }
+
+    // Tells whether the number is below zero.
+    fn IsNegative(self) bool {
+        self.negative
+    }
+
+    // Tells whether the number is odd.
+    fn IsOdd(self) bool {
+        !self.digits.IsEmpty() && (self.digits.At(0) & 1) == 1
+    }
+
+    // Returns the same number again.
+    fn Copy(self) Int {
+        Int { negative = self.negative digits = self.digits.Copy() }
+    }
+
+    // Returns the number with the other sign.
+    fn Negate(self) Int {
+        signed(!self.negative, self.digits.Copy())
+    }
+
+    // Returns the number without its sign.
+    fn Abs(self) Int {
+        signed(false, self.digits.Copy())
+    }
+
+    // Returns -1 when this number is smaller, 1 when it is larger and 0 when
+    // both are the same.
+    fn Compare(self, other Int) i32 {
+        if self.negative != other.negative {
+            if self.negative return -1
+            return 1
+        }
+        if self.negative return compareOf(other.digits, self.digits)
+        compareOf(self.digits, other.digits)
+    }
+
+    // Tells whether both numbers are the same.
+    fn Equal(self, other Int) bool {
+        self.Compare(other) == 0
+    }
+
+    // Returns the sum.
+    fn Add(self, other Int) Int {
+        if self.negative == other.negative {
+            var sum = self.digits.Copy()
+            addAt(&sum, other.digits, 0)
+            return signed(self.negative, $sum)
+        }
+        if compareOf(self.digits, other.digits) < 0 {
+            var rest = other.digits.Copy()
+            subFrom(&rest, self.digits)
+            return signed(other.negative, $rest)
+        }
+        var rest = self.digits.Copy()
+        subFrom(&rest, other.digits)
+        signed(self.negative, $rest)
+    }
+
+    // Returns the difference.
+    fn Sub(self, other Int) Int {
+        self.Add(other.Negate())
+    }
+
+    // Returns the product.
+    fn Mul(self, other Int) Int {
+        const product = mulOf(self.digits, other.digits)
+        signed(self.negative != other.negative, $product)
+    }
+
+    // Divides as `/` and `%` do: the quotient is rounded towards zero, and the
+    // rest has the sign of this number. A divisor of zero panics.
+    fn Divide(self, by Int) Division {
+        if by.IsZero() {
+            panic("division by zero")
+        }
+        const quotient { whole rest } = divOf(self.digits, by.digits)
+        Division {
+            Quotient = signed(self.negative != by.negative, $whole)
+            Rest = signed(self.negative, $rest)
+        }
+    }
+
+    // Returns the rest of a division that is never below zero, as arithmetic
+    // with a modulus needs it. A divisor of zero panics.
+    fn Mod(self, by Int) Int {
+        const Division { Quotient as whole Rest as rest } = self.Divide(by)
+        if rest.negative return rest.Add(by.Abs())
+        rest
+    }
+
+    // Returns the number times itself as often as told.
+    fn Power(self, times u64) Int {
+        var out = FromU64(1)
+        var square = self.Copy()
+        var left = times
+        while left > 0 {
+            if (left & 1) == 1 {
+                out = out.Mul(square)
+            }
+            left = left >> 1
+            if left > 0 {
+                square = square.Mul(square)
+            }
+        }
+        out
+    }
+
+    // Returns the largest number whose square is not larger than this one, or
+    // nothing below zero.
+    fn Sqrt(self) Option<Int> {
+        if self.negative return .None
+        if self.IsZero() return .Some(self.Copy())
+        // Newton's steps come down from a number that is too large.
+        var root = FromU64(1).ShiftLeft(self.Bits() / 2 + 1)
+        while true {
+            const next = root.Add(self.Divide(root).Quotient).ShiftRight(1)
+            if next.Compare(root) >= 0 return .Some(root)
+            root = next
+        }
+        .None
+    }
+
+    // Counts the bits of the number without its sign, up to the highest one.
+    fn Bits(self) usize {
+        bitsOf(self.digits)
+    }
+
+    // Tells whether a bit is one, counted from the lowest. Numbers below zero
+    // are in two's complement with ones without end.
+    fn Bit(self, place usize) bool {
+        const digit = complementAt(self, place / 32)
+        ((digit >> u64.From(place % 32)) & 1) == 1
+    }
+
+    // Returns the number times two as often as told.
+    fn ShiftLeft(self, bits usize) Int {
+        const moved = raised(self.digits, bits)
+        signed(self.negative, $moved)
+    }
+
+    // Returns the number divided by two as often as told, rounded down.
+    fn ShiftRight(self, bits usize) Int {
+        const moved = lowered(self.digits, bits)
+        const out = signed(self.negative, $moved)
+        if !self.negative return out
+        const back = raised(out.digits, bits)
+        if compareOf(back, self.digits) == 0 return out
+        out.Sub(FromU64(1))
+    }
+
+    // Returns the bits that are one in both numbers, in two's complement.
+    fn And(self, other Int) Int {
+        combined(self, other, fn(left u64, right u64) u64 {
+            left & right
+        })
+    }
+
+    // Returns the bits that are one in any of both numbers, in two's
+    // complement.
+    fn Or(self, other Int) Int {
+        combined(self, other, fn(left u64, right u64) u64 {
+            left | right
+        })
+    }
+
+    // Returns the bits that differ in both numbers, in two's complement.
+    fn Xor(self, other Int) Int {
+        combined(self, other, fn(left u64, right u64) u64 {
+            left ^ right
+        })
+    }
+
+    // Returns the number with every bit turned, which is one below its
+    // negative.
+    fn Not(self) Int {
+        self.Negate().Sub(FromU64(1))
+    }
+
+    // Returns the number when it fits in 64 bits without a sign.
+    fn AsU64(self) Option<u64> {
+        if self.negative || self.digits.Len() > 2 return .None
+        .Some(lowOf(self.digits))
+    }
+
+    // Returns the number when it fits in 64 bits with a sign.
+    fn AsI64(self) Option<i64> {
+        if self.digits.Len() > 2 return .None
+        const low = lowOf(self.digits)
+        const highest u64 = 0x8000000000000000
+        if self.negative {
+            if low > highest return .None
+            return .Some(octets.Signed(0xFFFFFFFFFFFFFFFF - (low - 1)))
+        }
+        if low >= highest return .None
+        .Some(octets.Signed(low))
+    }
+
+    // Returns the bytes of the number without its sign, the highest first and
+    // without zeros before them.
+    fn Bytes(self) octets.Octets {
+        var out = octets.New()
+        var at = (self.Bits() + 7) / 8
+        while at > 0 {
+            at -= 1
+            const digit = self.digits.At(at / 4)
+            out.Push((digit >> (u64.From(at % 4) * 8)) & 255)
+        }
+        out
+    }
+}
+
+// The outcome of a division.
+struct Division {
+    // Tells how often the divisor fits.
+    Quotient Int
+    // Holds what is left over.
+    Rest Int
+}
+
+// Puts a sign to digits. Zero has none.
+fn signed(negative bool, $digits vec.Words) Int {
+    if digits.IsEmpty() return Int { negative = false digits = digits }
+    Int { negative = negative digits = digits }
+}
+
+fn lowOf(digits vec.Words) u64 {
+    var out u64 = 0
+    if digits.Len() > 0 {
+        out = digits.At(0)
+    }
+    if digits.Len() > 1 {
+        out = out | (digits.At(1) << 32)
+    }
+    out
+}
+
+// Returns a digit of a number in two's complement.
+fn complementAt(value Int, place usize) u64 {
+    var digit u64 = 0
+    if place < value.digits.Len() {
+        digit = value.digits.At(place)
+    }
+    if !value.negative return digit
+    var at usize = 0
+    while at < place && at < value.digits.Len() {
+        if value.digits.At(at) != 0 return digit ^ 0xFFFFFFFF
+        at += 1
+    }
+    const base u64 = 0x100000000
+    (base - digit) & 0xFFFFFFFF
+}
+
+fn complemented(value Int, size usize) vec.Words {
+    var out = vec.NewWords()
+    var carry u64 = 1
+    while out.Len() < size {
+        var digit u64 = 0
+        if out.Len() < value.digits.Len() {
+            digit = value.digits.At(out.Len())
+        }
+        if value.negative {
+            carry += digit ^ 0xFFFFFFFF
+            digit = carry & 0xFFFFFFFF
+            carry = carry >> 32
+        }
+        out.Push(digit)
+    }
+    out
+}
+
+fn combined(left Int, right Int, join fn(u64, u64) u64) Int {
+    var size = left.digits.Len()
+    if right.digits.Len() > size {
+        size = right.digits.Len()
+    }
+    size += 1
+    const first = complemented(left, size)
+    const second = complemented(right, size)
+    var out = vec.NewWords()
+    while out.Len() < size {
+        const at = out.Len()
+        out.Push(join(first.At(at), second.At(at)))
+    }
+    const negative = out.At(size - 1) >> 31 == 1
+    if negative {
+        const same = Int { negative = true digits = out.Copy() }
+        out = complemented(same, size)
+    }
+    trim(&out)
+    signed(negative, $out)
+}
+
+// Makes a number.
+fn FromU64(value u64) Int {
+    Int { negative = false digits = wordsOf(value) }
+}
+
+// Makes a number.
+fn FromI64(value i64) Int {
+    if value >= 0 return FromU64(octets.Unsigned(value))
+    const less = octets.Unsigned(-(value + 1)) + 1
+    Int { negative = true digits = wordsOf(less) }
+}
+
+// Makes a number that is not below zero from its bytes, the highest first.
+fn FromBytes(data octets.Octets) Int {
+    var digits = vec.NewWords()
+    var end = data.Len()
+    while end > 0 {
+        const size usize = 4 if end > 4 else end
+        digits.Push(data.Big(end - size, size))
+        end -= size
+    }
+    trim(&digits)
+    signed(false, $digits)
+}

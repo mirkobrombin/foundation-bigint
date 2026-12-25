@@ -1,0 +1,224 @@
+package bigint
+
+import octets
+import std.format
+import std.fs
+import std.text
+import vec
+
+struct line {
+    name String
+    numbers vec.Vec<Int>
+
+    fn at(self, place usize) Int {
+        const found = self.numbers.At(place, fn(value Int) Int {
+            value.Copy()
+        }) else {
+            panic(self.name + " has too few numbers")
+        }
+        found
+    }
+
+    fn small(self, place usize) usize {
+        const value = self.at(place).AsU64() else {
+            panic("not small")
+        }
+        usize.From(value)
+    }
+
+    fn same(self, place usize, got Int) void {
+        if got.Equal(self.at(place)) return
+        var numbers = ""
+        self.numbers.Each(
+            fn(index usize, value Int) void capture(&numbers) {
+                numbers += " " + value.Text()
+            }
+        )
+        panic(
+            self.name + " " + format.Usize(place) + " got " + got.Text() +
+            " in" + numbers
+        )
+    }
+}
+
+fn number(value String) Int {
+    const out = Parse(value) else {
+        panic("not a number: " + value)
+    }
+    expect(out.Text() == value)
+    out
+}
+
+// Visits the cases with a name.
+fn each(name String, visit fn(line) void) void {
+    const file = fs.ReadBytesSync("testdata/cases.txt", 4194304) else {
+        panic("cannot read the cases")
+    }
+    const all = octets.FromBytes(file)
+    const wanted = octets.FromText(name + " ")
+    var seen = 0
+    var at usize = 0
+    while at < all.Len() {
+        const asked = all.Holds(wanted, at)
+        var case = line { name = text.Copy(name) numbers = vec.New<Int>() }
+        var start = at + wanted.Len()
+        while all.At(at) != 10 {
+            at += 1
+            if asked && at > start && all.At(at) <= 32 {
+                const digits = all.Part(start, at).Text() else {
+                    panic("text")
+                }
+                case.numbers.Push(number(digits))
+                start = at + 1
+            }
+        }
+        at += 1
+        if asked {
+            visit(case)
+            seen += 1
+        }
+    }
+    expect(seen > 0)
+}
+
+test "sums, products and bits are right" {
+    each("add", fn(line line) void {
+        const a = line.at(0)
+        const b = line.at(1)
+        line.same(2, a.Add(b))
+        line.same(3, a.Sub(b))
+        line.same(4, a.Mul(b))
+        line.same(5, a.And(b))
+        line.same(6, a.Or(b))
+        line.same(7, a.Xor(b))
+        line.same(8, a.Gcd(b))
+        line.same(9, FromI64(i64.From(a.Compare(b))))
+        const none = FromI64(-1)
+        expect(a.Not().Equal(a.Xor(none)))
+    })
+}
+
+test "divisions are right" {
+    each("div", fn(line line) void {
+        const a = line.at(0)
+        const b = line.at(1)
+        const both = a.Divide(b)
+        line.same(2, both.Quotient)
+        line.same(3, both.Rest)
+        line.same(4, a.Mod(b))
+    })
+}
+
+test "shifts and roots are right" {
+    each("shift", fn(line line) void {
+        const a = line.at(0)
+        const by = line.small(1)
+        line.same(2, a.ShiftLeft(by))
+        line.same(3, a.ShiftRight(by))
+        expect(a.Bits() == line.small(4))
+        expect(a.Bit(by) == (line.small(5) == 1))
+    })
+    each("root", fn(line line) void {
+        const root = line.at(0).Sqrt() else {
+            panic("no root")
+        }
+        line.same(1, root)
+    })
+    expect(FromI64(-1).Sqrt().IsNone())
+}
+
+test "powers and inverses with a modulus are right" {
+    each("power", fn(line line) void {
+        const found = line.at(0).PowerMod(line.at(1), line.at(2)) else {
+            panic("no power")
+        }
+        line.same(3, found)
+    })
+    each("inverse", fn(line line) void {
+        const base = line.at(0)
+        const modulus = line.at(1)
+        match base.InverseMod(modulus) {
+            Some(found): {
+                line.same(2, found)
+                const back = base.PowerMod(FromI64(-1), modulus) else {
+                    panic("no power")
+                }
+                expect(back.Equal(found))
+            }
+            None: expect(line.at(2).IsNegative())
+        }
+    })
+    expect(FromU64(3).PowerMod(FromU64(3), FromU64(0)).IsNone())
+}
+
+test "primes are told from others" {
+    each("prime", fn(line line) void {
+        if line.at(0).IsPrime() != (line.small(1) == 1) {
+            panic("wrong about " + line.at(0).Text())
+        }
+    })
+    each("next", fn(line line) void {
+        line.same(1, line.at(0).NextPrime())
+    })
+    // All primes below 10000 are 1229.
+    var count = 0
+    var at u64 = 0
+    while at < 10000 {
+        if FromU64(at).IsPrime() {
+            count += 1
+        }
+        at += 1
+    }
+    expect(count == 1229)
+}
+
+fn written(value String, base u64) String {
+    const out = ParseIn(value, base) else {
+        return "none"
+    }
+    out.TextIn(base)
+}
+
+test "numbers are read and written in every base" {
+    expect(written("-DeadBeef00000000000000001", 16) ==
+        "-deadbeef00000000000000001")
+    expect(written("+000z", 36) == "z" && written("-0", 10) == "0")
+    for wrong in ["", "-", "+", "1 ", " 1", "--1", "1a", "1.0", "١"] {
+        expect(written(wrong, 10) == "none")
+    }
+    expect(written("2", 2) == "none")
+    const value = number("-123456789012345678901234567890123456789")
+    var base u64 = 2
+    while base <= 36 {
+        const back = ParseIn(value.TextIn(base), base) else {
+            panic("cannot read back")
+        }
+        expect(back.Equal(value))
+        base += 1
+    }
+}
+
+test "numbers of 64 bits and bytes go in and out" {
+    const values [7]i64 = [
+        0, 1, -1, 4294967296, -4294967296, 9223372036854775807,
+        -9223372036854775808
+    ]
+    for value in values {
+        const back = FromI64(value).AsI64() else {
+            panic("does not fit")
+        }
+        expect(back == value && FromI64(value).Text() == format.I64(value))
+    }
+    expect(number("9223372036854775808").AsI64().IsNone())
+    expect(number("-9223372036854775809").AsI64().IsNone())
+    expect(number("18446744073709551616").AsU64().IsNone())
+    expect(FromI64(-1).AsU64().IsNone())
+    const data = octets.FromHex("0000000102030405060708") else {
+        panic("hex")
+    }
+    expect(FromBytes(data).Bytes().Hex() == "0102030405060708")
+    expect(FromBytes(data).Text() == "72623859790382856")
+    expect(FromU64(0).Bytes().IsEmpty() && FromU64(256).Bytes().Len() == 2)
+    expect(FromI64(-3).Power(3).Text() == "-27")
+    expect(FromU64(0).Power(0).Text() == "1")
+}

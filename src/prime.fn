@@ -1,0 +1,184 @@
+package bigint
+
+methods Int {
+    // Tells whether the number is a prime. This is the test of Baillie,
+    // Pomerance, Selfridge and Wagstaff: it is proven right below 2^64, and no
+    // number beyond is known that deceives it.
+    fn IsPrime(self) bool {
+        if self.negative || self.Bits() < 2 return false
+        var small u64 = 2
+        while small < 212 {
+            var digits = self.digits.Copy()
+            const rest = shrinkBy(&digits, small)
+            if rest == 0 return self.Compare(FromU64(small)) == 0
+            small += 1
+        }
+        if self.Bits() < 16 return true
+        passesPowers(self) && passesLucas(self)
+    }
+
+    // Returns the first prime that is larger than this number.
+    fn NextPrime(self) Int {
+        const two = FromU64(2)
+        if self.Compare(two) < 0 return two
+        var out = self.Add(FromU64(1))
+        if !out.IsOdd() {
+            out = out.Add(FromU64(1))
+        }
+        while !out.IsPrime() {
+            out = out.Add(two)
+        }
+        out
+    }
+}
+
+// Counts the zeros below the lowest bit that is one.
+fn zerosBelow(value Int) usize {
+    var out usize = 0
+    while !value.Bit(out) {
+        out += 1
+    }
+    out
+}
+
+// Tells whether powers of two behave as they do for a prime.
+fn passesPowers(value Int) bool {
+    const one = FromU64(1)
+    const last = value.Sub(one)
+    const zeros = zerosBelow(last)
+    const start = FromU64(2).PowerMod(last.ShiftRight(zeros), value) else {
+        return false
+    }
+    var power = start
+    if power.Equal(one) return true
+    var turn usize = 0
+    while turn < zeros {
+        if power.Equal(last) return true
+        power = power.Mul(power).Mod(value)
+        turn += 1
+    }
+    false
+}
+
+// Returns the symbol of Jacobi: -1, 0 or 1. The lower number must be odd and
+// above zero.
+fn jacobi(upper Int, lower Int) i32 {
+    var top = upper.Mod(lower)
+    var base = lower.Copy()
+    var out = 1
+    while !top.IsZero() {
+        const zeros = zerosBelow(top)
+        top = top.ShiftRight(zeros)
+        const eighth = base.digits.At(0) & 7
+        if zeros % 2 == 1 && (eighth == 3 || eighth == 5) {
+            out = -out
+        }
+        if (top.digits.At(0) & 3) == 3 && (eighth & 3) == 3 {
+            out = -out
+        }
+        const next = base.Mod(top)
+        base = top
+        top = next
+    }
+    if base.Compare(FromU64(1)) == 0 return out
+    0
+}
+
+// Finds the first of 5, -7, 9, -11 and so on whose symbol is -1. Returns
+// nothing when the number shows itself as no prime on the way.
+fn selfridge(value Int) Option<Int> {
+    var number i64 = 5
+    while true {
+        const found = FromI64(number)
+        const symbol = jacobi(found, value)
+        if symbol == -1 return .Some(found)
+        if symbol == 0 return .None
+        // Only squares go on for long.
+        if number == 21 && isSquare(value) return .None
+        if number > 0 {
+            number = -(number + 2)
+        } else {
+            number = -(number - 2)
+        }
+    }
+    .None
+}
+
+fn isSquare(value Int) bool {
+    const root = value.Sqrt() else {
+        return false
+    }
+    root.Mul(root).Equal(value)
+}
+
+struct lucas {
+    modulus Int
+    d Int
+    q Int
+    first Int
+    second Int
+    power Int
+
+    fn double(&self) void {
+        self.first = self.first.Mul(self.second).Mod(self.modulus)
+        self.doubleSecond()
+    }
+
+    fn doubleSecond(&self) void {
+        const square = self.second.Mul(self.second)
+        const less = self.power.ShiftLeft(1)
+        self.second = square.Sub(less).Mod(self.modulus)
+        self.power = self.power.Mul(self.power).Mod(self.modulus)
+    }
+
+    fn step(&self) void {
+        const sum = self.first.Add(self.second)
+        const other = self.d.Mul(self.first).Add(self.second)
+        self.first = self.half(sum)
+        self.second = self.half(other)
+        self.power = self.power.Mul(self.q).Mod(self.modulus)
+    }
+
+    fn half(self, value Int) Int {
+        if value.IsOdd() {
+            return value.Add(self.modulus).ShiftRight(1).Mod(self.modulus)
+        }
+        value.ShiftRight(1).Mod(self.modulus)
+    }
+}
+
+// Tells whether the strong sequences of Lucas behave as they do for a prime.
+fn passesLucas(value Int) bool {
+    const d = selfridge(value) else {
+        return false
+    }
+    const one = FromU64(1)
+    const q = one.Sub(d).ShiftRight(2)
+    const next = value.Add(one)
+    const zeros = zerosBelow(next)
+    const odd = next.ShiftRight(zeros)
+    var state = lucas {
+        modulus = value.Copy()
+        d = d.Copy()
+        q = q.Copy()
+        first = one.Copy()
+        second = one.Copy()
+        power = q.Mod(value)
+    }
+    var at = odd.Bits() - 1
+    while at > 0 {
+        at -= 1
+        state.double()
+        if odd.Bit(at) {
+            state.step()
+        }
+    }
+    if state.first.IsZero() return true
+    var turn usize = 0
+    while turn < zeros {
+        if state.second.IsZero() return true
+        state.doubleSecond()
+        turn += 1
+    }
+    false
+}

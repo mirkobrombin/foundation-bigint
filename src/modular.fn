@@ -1,0 +1,184 @@
+package bigint
+
+import vec
+
+methods Int {
+    // Returns the greatest number that divides both, which is never below
+    // zero.
+    fn Gcd(self, other Int) Int {
+        var left = self.digits.Copy()
+        var right = other.digits.Copy()
+        while !right.IsEmpty() {
+            const quotient { whole rest } = divOf(left, right)
+            left = right
+            right = rest
+        }
+        signed(false, $left)
+    }
+
+    // Returns the number whose product with this one leaves a rest of 1, or
+    // nothing when there is none.
+    fn InverseMod(self, modulus Int) Option<Int> {
+        if modulus.IsZero() return .None
+        var before = modulus.Abs()
+        var now = self.Mod(modulus)
+        var factorBefore = FromU64(0)
+        var factor = FromU64(1)
+        while !now.IsZero() {
+            const Division { Quotient as whole Rest as rest } =
+                before.Divide(now)
+            const next = factorBefore.Sub(whole.Mul(factor))
+            before = now
+            now = rest
+            factorBefore = factor
+            factor = next
+        }
+        if before.Compare(FromU64(1)) != 0 return .None
+        .Some(factorBefore.Mod(modulus))
+    }
+
+    // Returns the rest of this number times itself as often as told, without
+    // ever computing the large number. Below zero the inverse is meant. Returns
+    // nothing for a modulus of zero, or when there is no inverse. The time that
+    // this takes depends on the numbers, so do not use it with secrets.
+    fn PowerMod(self, times Int, modulus Int) Option<Int> {
+        if modulus.IsZero() return .None
+        if times.negative {
+            const inverse = self.InverseMod(modulus) else {
+                return .None
+            }
+            return inverse.PowerMod(times.Negate(), modulus)
+        }
+        const base = self.Mod(modulus)
+        const one = FromU64(1).Mod(modulus)
+        if modulus.IsOdd() && !one.IsZero() {
+            return .Some(powerOdd(base, times, modulus))
+        }
+        var out = one.Copy()
+        var at = times.Bits()
+        while at > 0 {
+            at -= 1
+            out = out.Mul(out).Mod(modulus)
+            if times.Bit(at) {
+                out = out.Mul(base).Mod(modulus)
+            }
+        }
+        .Some(out)
+    }
+}
+
+// Raises to a power with the products of Montgomery, which need no division.
+// The modulus must be odd and more than one.
+fn powerOdd(base Int, times Int, modulus Int) Int {
+    const size = modulus.digits.Len()
+    const by = modulus.digits.Copy()
+    const inverse = inverseOf(by.At(0))
+    const square = FromU64(1).ShiftLeft(size * 64).Mod(modulus)
+    const one = FromU64(1).ShiftLeft(size * 32).Mod(modulus)
+    // The powers from 0 to 15, so that four bits need one product.
+    var powers = vec.New<vec.Words>()
+    powers.Push(padded(one.digits, size))
+    const wide = padded(square.digits, size)
+    const first = montgomery(padded(base.digits, size), wide, by, inverse)
+    var last = first.Copy()
+    while powers.Len() < 16 {
+        powers.Push(last.Copy())
+        last = montgomery(last, first, by, inverse)
+    }
+    var out = padded(one.digits, size)
+    var at = (times.Bits() + 3) / 4
+    while at > 0 {
+        at -= 1
+        var turn = 0
+        while turn < 4 {
+            out = montgomery(out, out, by, inverse)
+            turn += 1
+        }
+        const digit = times.digits.At(at / 8) >> (u64.From(at % 8) * 4)
+        const place = usize.From(digit & 15)
+        if place == 0 {
+            continue
+        }
+        const power = powers.At(place, fn(power vec.Words) vec.Words {
+            power.Copy()
+        }) else {
+            panic("power is missing")
+        }
+        out = montgomery(out, power, by, inverse)
+    }
+    var result = montgomery(out, padded(wordsOf(1), size), by, inverse)
+    trim(&result)
+    signed(false, $result)
+}
+
+fn padded(digits vec.Words, size usize) vec.Words {
+    var out = digits.Copy()
+    out.Resize(size, 0)
+    out
+}
+
+// Returns the number whose product with an odd digit ends in all ones, which
+// is the negative of its inverse.
+fn inverseOf(digit u64) u64 {
+    const twice u64 = 0x100000002
+    var out u64 = 1
+    var step = 0
+    while step < 5 {
+        const wrong = twice - ((digit * out) & 0xFFFFFFFF)
+        out = (out * (wrong & 0xFFFFFFFF)) & 0xFFFFFFFF
+        step += 1
+    }
+    twice - 2 - out
+}
+
+// Multiplies and divides by a digit more than the modulus has, in turns.
+fn montgomery(
+    left vec.Words,
+    right vec.Words,
+    by vec.Words,
+    inverse u64
+) vec.Words {
+    const size = by.Len()
+    var out = vec.NewWords()
+    out.Resize(size + 1, 0)
+    var at usize = 0
+    while at < size {
+        const digit = right.At(at)
+        const low = out.At(0) + left.At(0) * digit
+        const less = ((low & 0xFFFFFFFF) * inverse) & 0xFFFFFFFF
+        var carry = low >> 32
+        var other = ((low & 0xFFFFFFFF) + less * by.At(0)) >> 32
+        var place usize = 1
+        while place < size {
+            carry += out.At(place) + left.At(place) * digit
+            other += (carry & 0xFFFFFFFF) + less * by.At(place)
+            out.Set(place - 1, other & 0xFFFFFFFF)
+            carry = carry >> 32
+            other = other >> 32
+            place += 1
+        }
+        carry += out.At(size) + other
+        out.Set(size - 1, carry & 0xFFFFFFFF)
+        out.Set(size, carry >> 32)
+        at += 1
+    }
+    reduce(&out, by)
+    out
+}
+
+// Takes the modulus away once when a number reaches it, and keeps its size.
+fn reduce(&value vec.Words, by vec.Words) void {
+    const size = by.Len()
+    var at = size
+    if value.At(size) == 0 {
+        while at > 0 && value.At(at - 1) == by.At(at - 1) {
+            at -= 1
+        }
+        if at > 0 && value.At(at - 1) < by.At(at - 1) {
+            value.Resize(size, 0)
+            return
+        }
+    }
+    subFrom(&value, by)
+    value.Resize(size, 0)
+}

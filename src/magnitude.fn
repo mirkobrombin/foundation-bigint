@@ -1,0 +1,342 @@
+package bigint
+
+import vec
+
+// Magnitudes are digits in base 2^32, the lowest first, without zeros at the
+// end. Each stands in 64 bits, where the product of two digits and two more
+// digits always fit.
+
+fn trim(&digits vec.Words) void {
+    var size = digits.Len()
+    while size > 0 && digits.At(size - 1) == 0 {
+        size -= 1
+    }
+    digits.Resize(size, 0)
+}
+
+fn part(digits vec.Words, from usize, end usize) vec.Words {
+    var out = vec.NewWords()
+    var at = from
+    while at < end && at < digits.Len() {
+        out.Push(digits.At(at))
+        at += 1
+    }
+    trim(&out)
+    out
+}
+
+fn compareOf(left vec.Words, right vec.Words) i32 {
+    if left.Len() < right.Len() return -1
+    if left.Len() > right.Len() return 1
+    var at = left.Len()
+    while at > 0 {
+        at -= 1
+        if left.At(at) < right.At(at) return -1
+        if left.At(at) > right.At(at) return 1
+    }
+    0
+}
+
+// Adds a number to another one that is moved up by some digits.
+fn addAt(&into vec.Words, value vec.Words, from usize) void {
+    if into.Len() < from + value.Len() {
+        into.Resize(from + value.Len(), 0)
+    }
+    var carry u64 = 0
+    var at usize = 0
+    while at < value.Len() || carry != 0 {
+        if from + at == into.Len() {
+            into.Push(0)
+        }
+        if at < value.Len() {
+            carry += value.At(at)
+        }
+        carry += into.At(from + at)
+        into.Set(from + at, carry & 0xFFFFFFFF)
+        carry = carry >> 32
+        at += 1
+    }
+}
+
+// Takes a number away from one that is not smaller.
+fn subFrom(&into vec.Words, value vec.Words) void {
+    var borrow u64 = 0
+    var at usize = 0
+    while at < value.Len() || borrow != 0 {
+        var less = borrow
+        if at < value.Len() {
+            less += value.At(at)
+        }
+        const have = into.At(at)
+        borrow = 0
+        if have < less {
+            borrow = 1
+        }
+        into.Set(at, (borrow << 32) + have - less)
+        at += 1
+    }
+    trim(&into)
+}
+
+fn mulOf(left vec.Words, right vec.Words) vec.Words {
+    if left.Len() < right.Len() return mulOf(right, left)
+    const size = right.Len()
+    if size < 48 return mulShort(left, right)
+    if left.Len() > size + size / 2 return mulUneven(left, right)
+    // Three products of halves take the place of four, after Karatsuba.
+    const half = (left.Len() + 1) / 2
+    const leftLow = part(left, 0, half)
+    const leftHigh = part(left, half, left.Len())
+    const rightLow = part(right, 0, half)
+    const rightHigh = part(right, half, size)
+    const low = mulOf(leftLow, rightLow)
+    const high = mulOf(leftHigh, rightHigh)
+    var leftBoth = leftLow.Copy()
+    addAt(&leftBoth, leftHigh, 0)
+    var rightBoth = rightLow.Copy()
+    addAt(&rightBoth, rightHigh, 0)
+    var middle = mulOf(leftBoth, rightBoth)
+    subFrom(&middle, low)
+    subFrom(&middle, high)
+    var out = low.Copy()
+    addAt(&out, middle, half)
+    addAt(&out, high, half * 2)
+    trim(&out)
+    out
+}
+
+// Multiplies by a much shorter number, piece by piece.
+fn mulUneven(left vec.Words, right vec.Words) vec.Words {
+    var out = vec.NewWords()
+    var at usize = 0
+    while at < left.Len() {
+        const piece = part(left, at, at + right.Len())
+        const product = mulOf(piece, right)
+        addAt(&out, product, at)
+        at += right.Len()
+    }
+    trim(&out)
+    out
+}
+
+fn mulShort(left vec.Words, right vec.Words) vec.Words {
+    var out = vec.NewWords()
+    out.Resize(left.Len() + right.Len(), 0)
+    var at usize = 0
+    while at < right.Len() {
+        addProduct(&out, left, right.At(at), at)
+        at += 1
+    }
+    trim(&out)
+    out
+}
+
+// Adds a number times a digit, moved up by some digits. There must be room.
+fn addProduct(
+    &into vec.Words,
+    value vec.Words,
+    by u64,
+    from usize
+) void {
+    if by == 0 return
+    var carry u64 = 0
+    var at usize = 0
+    const size = value.Len()
+    while at < size {
+        carry += value.At(at) * by + into.At(from + at)
+        into.Set(from + at, carry & 0xFFFFFFFF)
+        carry = carry >> 32
+        at += 1
+    }
+    at += from
+    while carry != 0 {
+        carry += into.At(at)
+        into.Set(at, carry & 0xFFFFFFFF)
+        carry = carry >> 32
+        at += 1
+    }
+}
+
+// Multiplies by a digit and adds one.
+fn growBy(&digits vec.Words, by u64, add u64) void {
+    var carry = add
+    var at usize = 0
+    while at < digits.Len() {
+        carry += digits.At(at) * by
+        digits.Set(at, carry & 0xFFFFFFFF)
+        carry = carry >> 32
+        at += 1
+    }
+    if carry != 0 {
+        digits.Push(carry)
+    }
+}
+
+// Divides by a digit and returns the rest.
+fn shrinkBy(&digits vec.Words, by u64) u64 {
+    var rest u64 = 0
+    var at = digits.Len()
+    while at > 0 {
+        at -= 1
+        rest = (rest << 32) | digits.At(at)
+        digits.Set(at, rest / by)
+        rest = rest % by
+    }
+    trim(&digits)
+    rest
+}
+
+fn raised(digits vec.Words, bits usize) vec.Words {
+    var out = vec.NewWords()
+    if digits.IsEmpty() return out
+    out.Resize(bits / 32, 0)
+    const shift = u64.From(bits % 32)
+    var carry u64 = 0
+    var at usize = 0
+    while at < digits.Len() {
+        carry = carry | (digits.At(at) << shift)
+        out.Push(carry & 0xFFFFFFFF)
+        carry = carry >> 32
+        at += 1
+    }
+    if carry != 0 {
+        out.Push(carry)
+    }
+    out
+}
+
+fn lowered(digits vec.Words, bits usize) vec.Words {
+    var out = vec.NewWords()
+    const skip = bits / 32
+    const shift = u64.From(bits % 32)
+    var at = skip
+    while at < digits.Len() {
+        var wide = digits.At(at)
+        if at + 1 < digits.Len() {
+            wide = wide | (digits.At(at + 1) << 32)
+        }
+        out.Push((wide >> shift) & 0xFFFFFFFF)
+        at += 1
+    }
+    trim(&out)
+    out
+}
+
+// Counts the bits up to the highest one.
+fn bitsOf(digits vec.Words) usize {
+    if digits.IsEmpty() return 0
+    var out = (digits.Len() - 1) * 32
+    var last = digits.At(digits.Len() - 1)
+    while last != 0 {
+        last = last >> 1
+        out += 1
+    }
+    out
+}
+
+struct quotient {
+    whole vec.Words
+    rest vec.Words
+}
+
+// Divides by a number that is not zero.
+fn divOf(left vec.Words, right vec.Words) quotient {
+    if compareOf(left, right) < 0 {
+        return quotient { whole = vec.NewWords() rest = left.Copy() }
+    }
+    if right.Len() == 1 {
+        var whole = left.Copy()
+        const rest = shrinkBy(&whole, right.At(0))
+        return quotient { whole = whole rest = wordsOf(rest) }
+    }
+    // The divisor is moved up until its highest bit is one, so that its first
+    // two digits tell each digit of the quotient with an error of one at most.
+    const high usize = 32
+    const shift = (high - bitsOf(right) % 32) % 32
+    const by = raised(right, shift)
+    var rest = raised(left, shift)
+    rest.Push(0)
+    const size = by.Len()
+    var at = rest.Len() - size
+    var whole = vec.NewWords()
+    whole.Resize(at, 0)
+    while at > 0 {
+        at -= 1
+        var digit = guess(rest, by, at)
+        if takeProduct(&rest, by, digit, at) {
+            digit -= 1
+            giveBack(&rest, by, at)
+        }
+        whole.Set(at, digit)
+    }
+    trim(&whole)
+    trim(&rest)
+    quotient { whole = whole rest = lowered(rest, shift) }
+}
+
+fn guess(rest vec.Words, by vec.Words, at usize) u64 {
+    const size = by.Len()
+    const head = (rest.At(at + size) << 32) | rest.At(at + size - 1)
+    const first = by.At(size - 1)
+    var digit = head / first
+    var left = head % first
+    while digit > 0xFFFFFFFF ||
+        digit * by.At(size - 2) > ((left << 32) | rest.At(at + size - 2)) {
+        digit -= 1
+        left += first
+        if left > 0xFFFFFFFF return digit
+    }
+    digit
+}
+
+// Takes a product away and tells whether it was too much.
+fn takeProduct(
+    &rest vec.Words,
+    by vec.Words,
+    digit u64,
+    from usize
+) bool {
+    const base u64 = 0x100000000
+    var carry u64 = 0
+    var at usize = 0
+    while at < by.Len() {
+        carry += by.At(at) * digit
+        const less = carry & 0xFFFFFFFF
+        carry = carry >> 32
+        const have = rest.At(from + at)
+        if have < less {
+            rest.Set(from + at, base + have - less)
+            carry += 1
+        } else {
+            rest.Set(from + at, have - less)
+        }
+        at += 1
+    }
+    const have = rest.At(from + at)
+    if have < carry {
+        rest.Set(from + at, base + have - carry)
+        return true
+    }
+    rest.Set(from + at, have - carry)
+    false
+}
+
+fn giveBack(&rest vec.Words, by vec.Words, from usize) void {
+    var carry u64 = 0
+    var at usize = 0
+    while at < by.Len() {
+        carry += rest.At(from + at) + by.At(at)
+        rest.Set(from + at, carry & 0xFFFFFFFF)
+        carry = carry >> 32
+        at += 1
+    }
+    rest.Set(from + at, (rest.At(from + at) + carry) & 0xFFFFFFFF)
+}
+
+fn wordsOf(value u64) vec.Words {
+    var out = vec.NewWords()
+    out.Push(value & 0xFFFFFFFF)
+    out.Push(value >> 32)
+    trim(&out)
+    out
+}
